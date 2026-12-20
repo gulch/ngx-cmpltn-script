@@ -1,0 +1,193 @@
+diff --git a/src/event/ngx_event_openssl.c b/src/event/ngx_event_openssl.c
+index 490c99f..9508898 100644
+--- a/src/event/ngx_event_openssl.c
++++ b/src/event/ngx_event_openssl.c
+@@ -13,6 +13,10 @@
+ #include <zlib.h>
+ #endif
+ 
++#if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
++#include <brotli/encode.h>
++#endif
++
+ 
+ #define NGX_SSL_PASSWORD_BUFFER_SIZE  4096
+ 
+@@ -30,6 +34,10 @@ static void *ngx_ssl_cert_compression_alloc(void *opaque, u_int items,
+     u_int size);
+ static void ngx_ssl_cert_compression_free(void *opaque, void *address);
+ #endif
++#if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
++static int ngx_ssl_cert_compression_brotli_callback(ngx_ssl_conn_t *ssl_conn,
++    CBB *out, const uint8_t *in, size_t in_len);
++#endif
+ static int ngx_ssl_verify_callback(int ok, X509_STORE_CTX *x509_store);
+ static void ngx_ssl_info_callback(const ngx_ssl_conn_t *ssl_conn, int where,
+     int ret);
+@@ -140,6 +148,9 @@ int  ngx_ssl_ocsp_index;
+ int  ngx_ssl_index;
+ int  ngx_ssl_certificate_name_index;
+ int  ngx_ssl_certificate_comp_index;
++#if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
++static int  ngx_ssl_certificate_comp_br_index;
++#endif
+ int  ngx_ssl_client_hello_arg_index;
+ 
+ 
+@@ -290,6 +301,17 @@ ngx_ssl_init(ngx_log_t *log)
+         return NGX_ERROR;
+     }
+ 
++#if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
++
++    ngx_ssl_certificate_comp_br_index = X509_get_ex_new_index(0, NULL, NULL,
++                                                              NULL, NULL);
++    if (ngx_ssl_certificate_comp_br_index == -1) {
++        ngx_ssl_error(NGX_LOG_ALERT, log, 0, "X509_get_ex_new_index() failed");
++        return NGX_ERROR;
++    }
++
++#endif
++
+     ngx_ssl_client_hello_arg_index = SSL_CTX_get_ex_new_index(0, NULL, NULL,
+                                                               NULL, NULL);
+     if (ngx_ssl_client_hello_arg_index == -1) {
+@@ -750,6 +772,23 @@ ngx_ssl_certificate_compression(ngx_conf_t *cf, ngx_ssl_t *ssl,
+ 
+ #elif (NGX_ZLIB && defined TLSEXT_cert_compression_zlib)
+ 
++#if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
++
++    /* algorithms are registered in server preference order, brotli first */
++
++    if (SSL_CTX_add_cert_compression_alg(ssl->ctx,
++                                         TLSEXT_cert_compression_brotli,
++                                         ngx_ssl_cert_compression_brotli_callback,
++                                         NULL)
++        == 0)
++    {
++        ngx_ssl_error(NGX_LOG_EMERG, ssl->log, 0,
++                      "SSL_CTX_add_cert_compression_alg(brotli) failed");
++        return NGX_ERROR;
++    }
++
++#endif
++
+     if (SSL_CTX_add_cert_compression_alg(ssl->ctx, TLSEXT_cert_compression_zlib,
+                                          ngx_ssl_cert_compression_callback,
+                                          NULL)
+@@ -921,6 +960,96 @@ ngx_ssl_cert_compression_free(void *opaque, void *address)
+ #endif
+ 
+ 
++#if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
++
++static int
++ngx_ssl_cert_compression_brotli_callback(ngx_ssl_conn_t *ssl_conn, CBB *out,
++    const uint8_t *in, size_t in_len)
++{
++    int                rc;
++    X509              *cert;
++    u_char            *p;
++    size_t             len;
++    ngx_str_t         *comp;
++    ngx_connection_t  *c;
++
++#ifdef OPENSSL_IS_BORINGSSL
++    {
++    SSL_CTX    *ssl_ctx;
++    ngx_ssl_t  *ssl;
++
++    /* BoringSSL doesn't have certificate slots, we take the last set */
++
++    ssl_ctx = SSL_get_SSL_CTX(ssl_conn);
++    ssl = SSL_CTX_get_ex_data(ssl_ctx, ngx_ssl_index);
++    cert = ((X509 **) ssl->certs.elts)[ssl->certs.nelts - 1];
++    }
++#else
++
++    /*
++     * AWS-LC saves leaf certificate in SSL to associate with SSL_CTX,
++     * see https://github.com/aws/aws-lc/commit/e1ba2b3e5
++     */
++
++    cert = SSL_get_certificate(ssl_conn);
++
++#endif
++
++    comp = X509_get_ex_data(cert, ngx_ssl_certificate_comp_br_index);
++
++    if (comp != NULL) {
++        return CBB_add_bytes(out, comp->data, comp->len);
++    }
++
++    c = ngx_ssl_get_connection(ssl_conn);
++
++    len = BrotliEncoderMaxCompressedSize(in_len);
++
++    if (len == 0) {
++        ngx_log_error(NGX_LOG_ALERT, c->log, 0,
++                      "BrotliEncoderMaxCompressedSize(%uz) failed", in_len);
++        return 0;
++    }
++
++    p = ngx_alloc(sizeof(ngx_str_t) + len, c->log);
++    if (p == NULL) {
++        return 0;
++    }
++
++    comp = (ngx_str_t *) p;
++    comp->data = p + sizeof(ngx_str_t);
++
++    /* the result is cached in the certificate, so spend CPU only once */
++
++    if (BrotliEncoderCompress(BROTLI_MAX_QUALITY, BROTLI_DEFAULT_WINDOW,
++                              BROTLI_MODE_GENERIC, in_len, in, &len,
++                              comp->data)
++        != BROTLI_TRUE)
++    {
++        ngx_log_error(NGX_LOG_ALERT, c->log, 0,
++                      "BrotliEncoderCompress() failed");
++        ngx_free(p);
++        return 0;
++    }
++
++    comp->len = len;
++
++    if (X509_set_ex_data(cert, ngx_ssl_certificate_comp_br_index, p) == 0) {
++        ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "X509_set_ex_data() failed");
++
++        rc = CBB_add_bytes(out, comp->data, comp->len);
++
++        ngx_free(p);
++
++        return rc;
++    }
++
++    return CBB_add_bytes(out, comp->data, comp->len);
++}
++
++#endif
++
++
+ ngx_int_t
+ ngx_ssl_ciphers(ngx_conf_t *cf, ngx_ssl_t *ssl, ngx_str_t *ciphers,
+     ngx_uint_t prefer_server_ciphers)
+@@ -5422,6 +5551,17 @@ ngx_ssl_cleanup_ctx(void *data)
+             X509_set_ex_data(cert, ngx_ssl_certificate_comp_index, NULL);
+         }
+ 
++#if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
++
++        p = X509_get_ex_data(cert, ngx_ssl_certificate_comp_br_index);
++
++        if (p) {
++            ngx_free(p);
++            X509_set_ex_data(cert, ngx_ssl_certificate_comp_br_index, NULL);
++        }
++
++#endif
++
+         X509_free(cert);
+     }
+ 
