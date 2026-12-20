@@ -1,0 +1,13 @@
+diff --git a/src/event/ngx_event_openssl.c b/src/event/ngx_event_openssl.c
+index 490c99f..7761d12 100644
+--- a/src/event/ngx_event_openssl.c
++++ b/src/event/ngx_event_openssl.c
+@@ -829,7 +829,7 @@ ngx_ssl_cert_compression_callback(ngx_ssl_conn_t *ssl_conn, CBB *out,
+     zstream.zfree = ngx_ssl_cert_compression_free;
+     zstream.opaque = pool;
+ 
+-    rc = deflateInit(&zstream, Z_DEFAULT_COMPRESSION);
++    rc = deflateInit(&zstream, Z_BEST_COMPRESSION);
+ 
+     if (rc != Z_OK) {
+         ngx_log_error(NGX_LOG_ALERT, c->log, 0, "deflateInit() failed: %d", rc);
