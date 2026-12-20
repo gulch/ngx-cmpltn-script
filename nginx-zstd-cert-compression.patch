@@ -1,0 +1,186 @@
+diff --git a/src/event/ngx_event_openssl.c b/src/event/ngx_event_openssl.c
+index 00f9c3c..d49042c 100644
+--- a/src/event/ngx_event_openssl.c
++++ b/src/event/ngx_event_openssl.c
+@@ -17,6 +17,13 @@
+ #include <brotli/encode.h>
+ #endif
+ 
++#if (NGX_SSL_CERT_ZSTD && defined TLSEXT_cert_compression_zlib)
++#include <zstd.h>
++#ifndef TLSEXT_cert_compression_zstd
++#define TLSEXT_cert_compression_zstd  3  /* RFC 8879 */
++#endif
++#endif
++
+ 
+ #define NGX_SSL_PASSWORD_BUFFER_SIZE  4096
+ 
+@@ -38,6 +45,10 @@ static void ngx_ssl_cert_compression_free(void *opaque, void *address);
+ static int ngx_ssl_cert_compression_brotli_callback(ngx_ssl_conn_t *ssl_conn,
+     CBB *out, const uint8_t *in, size_t in_len);
+ #endif
++#if (NGX_SSL_CERT_ZSTD && defined TLSEXT_cert_compression_zstd)
++static int ngx_ssl_cert_compression_zstd_callback(ngx_ssl_conn_t *ssl_conn,
++    CBB *out, const uint8_t *in, size_t in_len);
++#endif
+ static int ngx_ssl_verify_callback(int ok, X509_STORE_CTX *x509_store);
+ static void ngx_ssl_info_callback(const ngx_ssl_conn_t *ssl_conn, int where,
+     int ret);
+@@ -151,6 +162,9 @@ int  ngx_ssl_certificate_comp_index;
+ #if (NGX_SSL_CERT_BROTLI && defined TLSEXT_cert_compression_brotli)
+ static int  ngx_ssl_certificate_comp_br_index;
+ #endif
++#if (NGX_SSL_CERT_ZSTD && defined TLSEXT_cert_compression_zstd)
++static int  ngx_ssl_certificate_comp_zstd_index;
++#endif
+ int  ngx_ssl_client_hello_arg_index;
+ 
+ 
+@@ -310,6 +324,17 @@ ngx_ssl_init(ngx_log_t *log)
+         return NGX_ERROR;
+     }
+ 
++#endif
++
++#if (NGX_SSL_CERT_ZSTD && defined TLSEXT_cert_compression_zstd)
++
++    ngx_ssl_certificate_comp_zstd_index = X509_get_ex_new_index(0, NULL, NULL,
++                                                                NULL, NULL);
++    if (ngx_ssl_certificate_comp_zstd_index == -1) {
++        ngx_ssl_error(NGX_LOG_ALERT, log, 0, "X509_get_ex_new_index() failed");
++        return NGX_ERROR;
++    }
++
+ #endif
+ 
+     ngx_ssl_client_hello_arg_index = SSL_CTX_get_ex_new_index(0, NULL, NULL,
+@@ -787,6 +812,21 @@ ngx_ssl_certificate_compression(ngx_conf_t *cf, ngx_ssl_t *ssl,
+         return NGX_ERROR;
+     }
+ 
++#endif
++
++#if (NGX_SSL_CERT_ZSTD && defined TLSEXT_cert_compression_zstd)
++
++    if (SSL_CTX_add_cert_compression_alg(ssl->ctx,
++                                         TLSEXT_cert_compression_zstd,
++                                         ngx_ssl_cert_compression_zstd_callback,
++                                         NULL)
++        == 0)
++    {
++        ngx_ssl_error(NGX_LOG_EMERG, ssl->log, 0,
++                      "SSL_CTX_add_cert_compression_alg(zstd) failed");
++        return NGX_ERROR;
++    }
++
+ #endif
+ 
+     if (SSL_CTX_add_cert_compression_alg(ssl->ctx, TLSEXT_cert_compression_zlib,
+@@ -1050,6 +1090,88 @@ ngx_ssl_cert_compression_brotli_callback(ngx_ssl_conn_t *ssl_conn, CBB *out,
+ #endif
+ 
+ 
++#if (NGX_SSL_CERT_ZSTD && defined TLSEXT_cert_compression_zstd)
++
++static int
++ngx_ssl_cert_compression_zstd_callback(ngx_ssl_conn_t *ssl_conn, CBB *out,
++    const uint8_t *in, size_t in_len)
++{
++    int                rc;
++    X509              *cert;
++    u_char            *p;
++    size_t             len;
++    ngx_str_t         *comp;
++    ngx_connection_t  *c;
++
++#ifdef OPENSSL_IS_BORINGSSL
++    {
++    SSL_CTX    *ssl_ctx;
++    ngx_ssl_t  *ssl;
++
++    /* BoringSSL doesn't have certificate slots, we take the last set */
++
++    ssl_ctx = SSL_get_SSL_CTX(ssl_conn);
++    ssl = SSL_CTX_get_ex_data(ssl_ctx, ngx_ssl_index);
++    cert = ((X509 **) ssl->certs.elts)[ssl->certs.nelts - 1];
++    }
++#else
++
++    /*
++     * AWS-LC saves leaf certificate in SSL to associate with SSL_CTX,
++     * see https://github.com/aws/aws-lc/commit/e1ba2b3e5
++     */
++
++    cert = SSL_get_certificate(ssl_conn);
++
++#endif
++
++    comp = X509_get_ex_data(cert, ngx_ssl_certificate_comp_zstd_index);
++
++    if (comp != NULL) {
++        return CBB_add_bytes(out, comp->data, comp->len);
++    }
++
++    c = ngx_ssl_get_connection(ssl_conn);
++
++    len = ZSTD_compressBound(in_len);
++
++    p = ngx_alloc(sizeof(ngx_str_t) + len, c->log);
++    if (p == NULL) {
++        return 0;
++    }
++
++    comp = (ngx_str_t *) p;
++    comp->data = p + sizeof(ngx_str_t);
++
++    /* the result is cached in the certificate, so spend CPU only once */
++
++    len = ZSTD_compress(comp->data, len, in, in_len, ZSTD_maxCLevel());
++
++    if (ZSTD_isError(len)) {
++        ngx_log_error(NGX_LOG_ALERT, c->log, 0,
++                      "ZSTD_compress() failed: %s", ZSTD_getErrorName(len));
++        ngx_free(p);
++        return 0;
++    }
++
++    comp->len = len;
++
++    if (X509_set_ex_data(cert, ngx_ssl_certificate_comp_zstd_index, p) == 0) {
++        ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "X509_set_ex_data() failed");
++
++        rc = CBB_add_bytes(out, comp->data, comp->len);
++
++        ngx_free(p);
++
++        return rc;
++    }
++
++    return CBB_add_bytes(out, comp->data, comp->len);
++}
++
++#endif
++
++
+ ngx_int_t
+ ngx_ssl_ciphers(ngx_conf_t *cf, ngx_ssl_t *ssl, ngx_str_t *ciphers,
+     ngx_uint_t prefer_server_ciphers)
+@@ -5560,6 +5682,17 @@ ngx_ssl_cleanup_ctx(void *data)
+             X509_set_ex_data(cert, ngx_ssl_certificate_comp_br_index, NULL);
+         }
+ 
++#endif
++
++#if (NGX_SSL_CERT_ZSTD && defined TLSEXT_cert_compression_zstd)
++
++        p = X509_get_ex_data(cert, ngx_ssl_certificate_comp_zstd_index);
++
++        if (p) {
++            ngx_free(p);
++            X509_set_ex_data(cert, ngx_ssl_certificate_comp_zstd_index, NULL);
++        }
++
+ #endif
+ 
+         X509_free(cert);
